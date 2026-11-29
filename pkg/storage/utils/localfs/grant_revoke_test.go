@@ -40,7 +40,7 @@ func newTestLocalfs(t *testing.T) (*localfs, context.Context, *provider.Referenc
 
 	config := &Config{Root: t.TempDir(), UserLayout: "{{.Username}}", ShareFolder: "/MyShares"}
 	config.ApplyDefaults()
-	db, err := initializeDB(config.Root, "test.db")
+	_, db, err := openDB(config)
 	if err != nil {
 		t.Fatal(err)
 	}
