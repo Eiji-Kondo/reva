@@ -72,6 +72,10 @@ type Config struct {
 	DBHost     string `mapstructure:"db_host"`
 	DBPort     int    `mapstructure:"db_port"`
 	DBName     string `mapstructure:"db_name"`
+	// LockStore selects where the locks of the tree live: memory (the default)
+	// keeps them in the process, redis shares them between revad instances.
+	LockStore  string                    `mapstructure:"lock_store"`
+	LockStores map[string]map[string]any `mapstructure:"lock_stores"`
 }
 
 func (c *Config) ApplyDefaults() {
@@ -109,6 +113,7 @@ type localfs struct {
 	db           *sql.DB
 	dialect      dbDialect
 	chunkHandler *chunking.ChunkHandler
+	lockStore    LockStore
 }
 
 // NewLocalFS returns a storage.FS interface implementation that controls then
@@ -129,11 +134,17 @@ func NewLocalFS(c *Config) (storage.FS, error) {
 		return nil, errors.Wrap(err, "localfs: error initializing db")
 	}
 
+	lockStore, err := newLockStore(c)
+	if err != nil {
+		return nil, errors.Wrap(err, "localfs: error initializing the lock store")
+	}
+
 	return &localfs{
 		conf:         c,
 		db:           db,
 		dialect:      dialect,
 		chunkHandler: chunking.NewChunkHandler(c.Uploads),
+		lockStore:    lockStore,
 	}, nil
 }
 
@@ -141,6 +152,11 @@ func (fs *localfs) Shutdown(ctx context.Context) error {
 	err := fs.db.Close()
 	if err != nil {
 		return errors.Wrap(err, "localfs: error closing db connection")
+	}
+	if closer, ok := fs.lockStore.(io.Closer); ok {
+		if err := closer.Close(); err != nil {
+			return errors.Wrap(err, "localfs: error closing the lock store")
+		}
 	}
 	return nil
 }
