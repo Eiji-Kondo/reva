@@ -5,18 +5,35 @@
 # share references, recycle bin) lives in postgres and is shared by two revad
 # instances over one tree. No sudo, no docker, no reva CLI.
 #
-#   STAGE=all       both checks (default)
+#   STAGE=all       every check (default): store, control, ACL
 #   STAGE=metadata  only the store check (favorite written on A, read on B)
 #   STAGE=share     only the ACL check (share on A, read through B)
+#   STAGE=live      the same checks against two nodes that already run, given
+#                   A_URL and B_URL; nothing is started, nothing is written
+#                   outside the two user homes, and what the run created is
+#                   deleted again (localfs moves it to the recycle bin, so each
+#                   run leaves one entry there per user). Use this one on a
+#                   deployment:
 #
-#   PGDB must exist already; create it once with `createdb reva_store` (or the
-#   equivalent psql/whatever the server offers). The script only reads and
-#   writes the localfs tables of that database.
+#                     STAGE=live A_URL=http://nas:19001 B_URL=http://nas2:19001 \
+#                       USER_A=marie PASS_A=... USER_B=einstein PASS_B=... \
+#                       ./verify-postgres-store.sh
+#
+#   For the self-contained stages PGDB must exist already; create it once with
+#   `createdb reva_store` (or the equivalent psql/whatever the server offers).
+#   The script only reads and writes the localfs tables of that database.
 #
 # Env: REVAD, WORK, PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDB, STAGE, KEEP
+#      A_GRPC A_HTTP B_GRPC B_HTTP C_GRPC C_HTTP   ports of the self-contained run
+#      A_URL B_URL                                 base urls for STAGE=live
+#      USER_A PASS_A USER_B PASS_B                 the two accounts for STAGE=live
 #   KEEP=1 leaves the work directory and the logs in place.
 
 set -u
+
+case "${1:-}" in
+        -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+esac
 
 REVAD=${REVAD:-$(command -v revad 2>/dev/null || true)}
 WORK=${WORK:-$HOME/reva-pg-store-test}
@@ -28,9 +45,14 @@ PGDB=${PGDB:-reva_store}
 STAGE=${STAGE:-all}
 KEEP=${KEEP:-0}
 
-A_GRPC=19142 A_HTTP=19001
-B_GRPC=19143 B_HTTP=19002
-C_GRPC=19144 C_HTTP=19003
+A_GRPC=${A_GRPC:-19142} A_HTTP=${A_HTTP:-19001}
+B_GRPC=${B_GRPC:-19143} B_HTTP=${B_HTTP:-19002}
+C_GRPC=${C_GRPC:-19144} C_HTTP=${C_HTTP:-19003}
+
+A_URL=${A_URL:-http://127.0.0.1:$A_HTTP}
+B_URL=${B_URL:-http://127.0.0.1:$B_HTTP}
+USER_A=${USER_A:-einstein} PASS_A=${PASS_A:-relativity}
+USER_B=${USER_B:-marie} PASS_B=${PASS_B:-radioactivity}
 
 PASS=0 FAIL=0
 
@@ -40,6 +62,10 @@ bad()  { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n' "$*"; }
 note() { printf '        %s\n' "$*"; }
 
 cleanup() {
+        live_cleanup
+        if [ "$STAGE" = "live" ]; then
+                return 0
+        fi
         for n in A B C; do
                 local pid
                 pid=$(cat "$WORK/$n.pid" 2>/dev/null || true)
@@ -54,12 +80,33 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# live_cleanup deletes what STAGE=live created on the running nodes. The share
+# goes first: the fork drops the recipient's reference with it.
+live_cleanup() {
+        [ -z "${LIVE_RUN:-}" ] && return 0
+        if [ -n "${LIVE_SHARE:-}" ]; then
+                curl -s -o /dev/null -u "$USER_A:$PASS_A" -X DELETE \
+                        "$A_URL/ocs/v1.php/apps/files_sharing/api/v1/shares/$LIVE_SHARE" \
+                        -H 'OCS-APIRequest: true'
+                note "deleted share $LIVE_SHARE again"
+        fi
+        if [ -n "${LIVE_FILE:-}" ]; then
+                curl -s -o /dev/null -u "$USER_A:$PASS_A" -X DELETE "$A_URL$LIVE_FILE"
+                note "deleted $LIVE_FILE again"
+        fi
+        LIVE_RUN=
+}
+
 # ---------------------------------------------------------------- environment
 
 probe() {
         say "environment"
         note "$(uname -m) $(uname -sr)"
         note "mem: $(awk '/MemTotal/ {printf "%d MB total", $2/1024}' /proc/meminfo), $(awk '/MemAvailable/ {printf "%d MB available", $2/1024}' /proc/meminfo)"
+        if [ "$STAGE" = "live" ]; then
+                note "nodes: A=$A_URL ($USER_A) B=$B_URL ($USER_B)"
+                return 0
+        fi
         if [ -z "$REVAD" ] || [ ! -x "$REVAD" ]; then
                 note "revad not found; set REVAD=/path/to/revad"
                 exit 1
@@ -438,28 +485,120 @@ stage_share() {
         fi
 }
 
+# ---------------------------------------------------------------- live
+
+# stage_live runs the same checks against two nodes that already serve traffic.
+# It starts nothing and needs neither revad nor psql: only the two base urls and
+# one account per node. Everything it creates is deleted again on exit.
+stage_live() {
+        say "live: the store of $A_URL and $B_URL"
+        local u code body
+        for u in "$A_URL" "$B_URL"; do
+                code=$(curl -s -o /dev/null -w '%{http_code}' -u "$USER_A:$PASS_A" -X PROPFIND \
+                        -H 'Depth: 0' "$u/remote.php/dav/files/$USER_A/")
+                if [ "$code" != "207" ]; then
+                        bad "$u answers $code for PROPFIND $USER_A"
+                        return 1
+                fi
+        done
+        ok "both nodes answer for $USER_A"
+
+        LIVE_RUN=1
+        LIVE_FILE="/remote.php/dav/files/$USER_A/reva-store-check-$$.txt"
+        local body_expected="store check $$"
+
+        code=$(curl -s -o /dev/null -w '%{http_code}' -u "$USER_A:$PASS_A" -X PUT \
+                "$A_URL$LIVE_FILE" --data-binary "$body_expected")
+        if [ "$code" = "201" ] || [ "$code" = "204" ]; then
+                ok "PUT through A ($code)"
+        else
+                bad "PUT through A answered $code"
+                return 1
+        fi
+
+        code=$(curl -s -o /dev/null -w '%{http_code}' -u "$USER_A:$PASS_A" -X PROPPATCH \
+                "$A_URL$LIVE_FILE" -H 'Content-Type: application/xml' --data-binary "$PROPPATCH_FAVORITE")
+        case "$code" in
+                200|207) ok "PROPPATCH favorite through A ($code)" ;;
+                *)       bad "PROPPATCH through A answered $code" ;;
+        esac
+
+        for u in "$A_URL" "$B_URL"; do
+                body=$(curl -s -u "$USER_A:$PASS_A" -X PROPFIND "$u$LIVE_FILE" -H 'Depth: 0' \
+                        -H 'Content-Type: application/xml' --data-binary "$PROPFIND_FAVORITE")
+                case "$body" in
+                        *'<oc:favorite>1</oc:favorite>'*) ok "$u reads the favorite" ;;
+                        *)                                bad "$u does not read the favorite" ;;
+                esac
+        done
+
+        local name=${LIVE_FILE##*/} res id
+        res=$(curl -s -u "$USER_A:$PASS_A" -X POST \
+                "$A_URL/ocs/v1.php/apps/files_sharing/api/v1/shares" -H 'OCS-APIRequest: true' \
+                -d "path=/$name" -d shareType=0 -d "shareWith=$USER_B" -d permissions=1)
+        id=$(printf '%s' "$res" | sed -n 's:.*<id>\([0-9]*\)</id>.*:\1:p' | head -1)
+        if [ -z "$id" ]; then
+                bad "share creation through A failed: $(printf '%s' "$res" | tr -d '\n' | cut -c1-160)"
+                return 1
+        fi
+        LIVE_SHARE=$id
+        ok "share created through A (id $id)"
+
+        res=$(curl -s -u "$USER_B:$PASS_B" -X POST \
+                "$A_URL/ocs/v1.php/apps/files_sharing/api/v1/shares/pending/$id" -H 'OCS-APIRequest: true')
+        case "$res" in
+                *'<statuscode>100</statuscode>'*) ok "$USER_B accepts the share through A" ;;
+                *) note "accept answered $(printf '%s' "$res" | tr -d '\n' | cut -c1-120)" ;;
+        esac
+
+        res=$(curl -s -u "$USER_B:$PASS_B" \
+                "$B_URL/ocs/v1.php/apps/files_sharing/api/v1/shares?shared_with_me=true" \
+                -H 'OCS-APIRequest: true')
+        case "$res" in
+                *"<id>$id</id>"*) ok "node B lists the share node A created, so the grant is in the shared store" ;;
+                *)                bad "node B does not list the share node A created" ;;
+        esac
+
+        code=$(curl -s -o /dev/null -w '%{http_code}' -u "$USER_B:$PASS_B" -X PROPFIND \
+                "$B_URL/remote.php/dav/files/$USER_B/MyShares/$name" -H 'Depth: 0')
+        if [ "$code" = "207" ]; then
+                ok "node B serves the shared file to $USER_B (207)"
+                body=$(curl -s -u "$USER_B:$PASS_B" "$B_URL/remote.php/dav/files/$USER_B/MyShares/$name")
+                [ "$body" = "$body_expected" ] && ok "the body read through node B is the one node A stored" \
+                        || bad "body through node B is '$body'"
+        else
+                note "node B answered $code for MyShares/$name"
+        fi
+}
+
 # ---------------------------------------------------------------- main
 
 probe
-if ! pg_reachable; then
-        say "postgres"
-        note "nothing listens on $PGHOST:$PGPORT; start the server (or set PGHOST/PGPORT)"
-        exit 1
-fi
-note "postgres at $PGHOST:$PGPORT, database $PGDB, user $PGUSER"
+case "$STAGE" in
+        live) ;;
+        *)
+                if ! pg_reachable; then
+                        say "postgres"
+                        note "nothing listens on $PGHOST:$PGPORT; start the server (or set PGHOST/PGPORT)"
+                        exit 1
+                fi
+                note "postgres at $PGHOST:$PGPORT, database $PGDB, user $PGUSER"
 
-rm -rf "$WORK"
-mkdir -p "$WORK"
-write_fixtures
-write_conf A "$A_GRPC" "$A_HTTP" postgres
-write_conf B "$B_GRPC" "$B_HTTP" postgres
-write_conf C "$C_GRPC" "$C_HTTP" sqlite
+                rm -rf "$WORK"
+                mkdir -p "$WORK"
+                write_fixtures
+                write_conf A "$A_GRPC" "$A_HTTP" postgres
+                write_conf B "$B_GRPC" "$B_HTTP" postgres
+                write_conf C "$C_GRPC" "$C_HTTP" sqlite
+                ;;
+esac
 
 case "$STAGE" in
         metadata) stage_metadata; stage_control ;;
         share)    stage_share ;;
         all)      stage_metadata; stage_control; stage_share ;;
-        *)        note "unknown STAGE=$STAGE (metadata|share|all)"; exit 2 ;;
+        live)     stage_live ;;
+        *)        note "unknown STAGE=$STAGE (metadata|share|all|live)"; exit 2 ;;
 esac
 
 say "result"
