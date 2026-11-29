@@ -225,3 +225,33 @@ func TestPostgresPoolIsBounded(t *testing.T) {
 		t.Errorf("MaxOpenConnections = %d, want %d", got, maxOpenConns)
 	}
 }
+
+// TestPostgresDSN keeps the dbname next to an empty password. libpq drops a
+// parameter whose unquoted value is empty, which silently connected to the
+// database named after the user instead of the configured one.
+func TestPostgresDSN(t *testing.T) {
+	info := config.Database{
+		Engine:     "postgres",
+		DBHost:     "db.example.org",
+		DBPort:     5432,
+		DBUsername: "reva",
+		DBName:     "reva_store",
+	}
+
+	dsn := postgresDSN(info)
+	if !strings.Contains(dsn, "dbname='reva_store'") {
+		t.Errorf("dsn lost the dbname: %q", dsn)
+	}
+	if strings.Contains(dsn, "password=") {
+		t.Errorf("dsn has a password field without a password: %q", dsn)
+	}
+
+	info.DBPassword = "it's a secret"
+	dsn = postgresDSN(info)
+	if !strings.Contains(dsn, `password='it\'s a secret'`) {
+		t.Errorf("dsn did not quote the password: %q", dsn)
+	}
+	if !strings.Contains(dsn, "dbname='reva_store'") {
+		t.Errorf("dsn lost the dbname: %q", dsn)
+	}
+}
