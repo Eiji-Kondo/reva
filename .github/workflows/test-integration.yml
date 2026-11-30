@@ -8,7 +8,7 @@ on:
 
 jobs:
   integration:
-    runs-on: self-hosted
+    runs-on: ${{ github.repository == 'cs3org/reva' && 'self-hosted' || 'ubuntu-latest' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -27,7 +27,7 @@ jobs:
           SQL_DBNAME: reva
     services:
       redis:
-        image: registry.cern.ch/docker.io/webhippie/redis
+        image: ${{ github.repository == 'cs3org/reva' && 'registry.cern.ch/docker.io/webhippie/redis' || 'webhippie/redis' }}
       mysql:
         image: mysql
         ports:
