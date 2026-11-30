@@ -4,6 +4,9 @@ on:
     tags:
       - "*"
 
+permissions:
+  contents: write
+
 jobs:
   release:
     runs-on: self-hosted
@@ -28,6 +31,7 @@ jobs:
           files: "dist/*"
           body_path: "changelog/NOTE.md"
   docker:
+    if: github.repository == 'cs3org/reva'
     strategy:
       fail-fast: false
       matrix:
