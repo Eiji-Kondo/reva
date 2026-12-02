@@ -27,7 +27,6 @@ import (
 
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
-	types "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
 	"github.com/cs3org/reva/v3/pkg/errtypes"
 	"github.com/cs3org/reva/v3/pkg/utils"
 	"github.com/pkg/errors"
@@ -230,9 +229,6 @@ func (fs *localfs) SetLock(ctx context.Context, ref *provider.Reference, lock *p
 	}
 
 	lock.User = holder
-	if lock.GetCreationTime() == nil {
-		lock.CreationTime = &types.Timestamp{Seconds: uint64(time.Now().Unix())}
-	}
 	if err := fs.lockStore.Create(ctx, key, lock); err != nil {
 		if _, ok := err.(errtypes.Conflict); ok {
 			// another instance took the lock between the read and the write
@@ -280,9 +276,6 @@ func (fs *localfs) RefreshLock(ctx context.Context, ref *provider.Reference, loc
 	if refreshed.GetLockId() == "" {
 		refreshed.LockId = existing.GetLockId()
 	}
-	// a refresh extends the lock, so keep the time it was originally taken
-	refreshed.CreationTime = existing.GetCreationTime()
-
 	if err := fs.lockStore.Replace(ctx, key, existing, refreshed); err != nil {
 		if _, ok := err.(errtypes.Conflict); ok {
 			return errtypes.Conflict("the lock changed while refreshing it")

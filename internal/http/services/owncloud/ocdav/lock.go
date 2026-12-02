@@ -33,7 +33,6 @@ import (
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	types "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
 	"github.com/cs3org/reva/v3/pkg/appctx"
-	"github.com/cs3org/reva/v3/pkg/service"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 )
@@ -77,7 +76,7 @@ func (s *svc) handleLock(w http.ResponseWriter, r *http.Request, ns string) {
 	ctx := r.Context()
 	log := appctx.GetLogger(ctx)
 
-	client, err := service.Gateway(ctx)
+	client, err := s.getClient()
 	if err != nil {
 		log.Error().Err(err).Msg("error getting grpc client")
 		w.WriteHeader(http.StatusInternalServerError)
@@ -346,4 +345,68 @@ func (s *svc) enforceLock(ctx context.Context, client gateway.GatewayAPIClient, 
 	log.Debug().Str("lockid", lock.GetLockId()).Msg("request does not present the lock token")
 	w.WriteHeader(http.StatusLocked)
 	return false
+}
+
+// activeLock renders a lock as the body of the DAV:lockdiscovery property, see
+// https://www.rfc-editor.org/rfc/rfc4918#section-14.12
+func (s *svc) activeLock(lock *provider.Lock, href string) string {
+	if lock == nil || lock.Type == provider.LockType_LOCK_TYPE_INVALID {
+		return ""
+	}
+
+	timeout := "Infinite"
+	if lock.Expiration != nil {
+		now := uint64(time.Now().Unix())
+		if lock.Expiration.Seconds <= now {
+			// storages only drop expired locks lazily, but they are no longer
+			// enforced, so don't report them
+			return ""
+		}
+		timeout = "Second-" + strconv.FormatUint(lock.Expiration.Seconds-now, 10)
+	}
+
+	// encoding/xml cannot render empty tags such as <d:write/>, see https://github.com/golang/go/issues/21399
+	var b strings.Builder
+	b.WriteString("<d:activelock>")
+
+	if lock.Type == provider.LockType_LOCK_TYPE_SHARED {
+		b.WriteString("<d:lockscope><d:shared/></d:lockscope>")
+	} else {
+		b.WriteString("<d:lockscope><d:exclusive/></d:lockscope>")
+	}
+	// write is the only lock type defined by the RFC
+	b.WriteString("<d:locktype><d:write/></d:locktype>")
+	// locks are never inherited by the members of a collection
+	b.WriteString("<d:depth>0</d:depth>")
+
+	if lock.User != nil || lock.AppName != "" {
+		b.WriteString("<d:owner>")
+		if lock.User != nil {
+			b.Write(s.xmlEscaped(lock.User.OpaqueId))
+		}
+		if lock.AppName != "" {
+			if lock.User != nil {
+				b.WriteString(" via ")
+			}
+			b.Write(s.xmlEscaped(lock.AppName))
+		}
+		b.WriteString("</d:owner>")
+	}
+
+	b.WriteString("<d:timeout>")
+	b.WriteString(timeout)
+	b.WriteString("</d:timeout>")
+
+	if lock.LockId != "" {
+		b.WriteString("<d:locktoken><d:href>")
+		b.Write(s.xmlEscaped(lock.LockId))
+		b.WriteString("</d:href></d:locktoken>")
+	}
+
+	b.WriteString("<d:lockroot><d:href>")
+	b.Write(s.xmlEscaped(href))
+	b.WriteString("</d:href></d:lockroot>")
+
+	b.WriteString("</d:activelock>")
+	return b.String()
 }

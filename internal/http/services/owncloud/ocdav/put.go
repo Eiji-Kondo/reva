@@ -295,7 +295,7 @@ func (s *svc) handlePut(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	}
 	httpReq.Header.Set(datagateway.TokenTransportHeader, token)
 	lockid := r.Header.Get(HeaderLockID)
-	if tokens := lockTokens(r.Header.Get("If")); len(tokens) == 1 {
+	if tokens := ifHeaderTokens(r.Header.Get(HeaderIf)); len(tokens) == 1 {
 		lockid = tokens[0]
 	}
 	if lockid != "" {

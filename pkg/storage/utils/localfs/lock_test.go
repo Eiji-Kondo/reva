@@ -86,10 +86,6 @@ func TestSetAndGetLock(t *testing.T) {
 	if err := fs.SetLock(ctx, ref, lock); err != nil {
 		t.Fatalf("SetLock: %v", err)
 	}
-	if lock.GetCreationTime() == nil {
-		t.Error("SetLock did not record the creation time")
-	}
-
 	got, err := fs.GetLock(ctx, ref)
 	if err != nil {
 		t.Fatalf("GetLock: %v", err)
@@ -171,9 +167,6 @@ func TestRefreshLock(t *testing.T) {
 	}
 	if got.GetExpiration().GetSeconds() <= original.GetExpiration().GetSeconds() {
 		t.Error("the refresh did not extend the expiration")
-	}
-	if got.GetCreationTime().GetSeconds() != original.GetCreationTime().GetSeconds() {
-		t.Error("the refresh changed the creation time")
 	}
 }
 
