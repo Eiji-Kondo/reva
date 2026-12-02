@@ -101,11 +101,11 @@ func TestPutAllowsReferenceResources(t *testing.T) {
 			Mtime: &typespb.Timestamp{},
 		},
 	}, nil)
-	// the resource holds no lock, so the upload may proceed
-	gatewayClient.On("GetLock", mock.Anything, mock.Anything).Return(&provider.GetLockResponse{
-		Status: &rpc.Status{Code: rpc.Code_CODE_NOT_FOUND},
-	}, nil)
-	gatewayClient.On("InitiateFileUpload", mock.Anything, mock.Anything).Return(&gateway.InitiateFileUploadResponse{
+	// an upload-only client does not replace the file it names, so its lock is
+	// not checked and the upload may proceed
+	gatewayClient.On("InitiateFileUpload", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		uploadedPath = args.Get(1).(*provider.InitiateFileUploadRequest).Ref.Path
+	}).Return(&gateway.InitiateFileUploadResponse{
 		Status: &rpc.Status{Code: rpc.Code_CODE_OK},
 		Protocols: []*gateway.FileUploadProtocol{
 			{Protocol: "simple", UploadEndpoint: mockServerUpload.URL, Token: "my-secret-token"},
