@@ -28,6 +28,7 @@ import (
 
 	_ "github.com/glebarez/go-sqlite"
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/pkg/errors"
 
@@ -190,6 +191,7 @@ func schema(dialect dbDialect) []string {
 			`CREATE TABLE IF NOT EXISTS user_interaction (resource TEXT, grantee TEXT, role TEXT DEFAULT '', favorite INTEGER DEFAULT 0, PRIMARY KEY (resource, grantee))`,
 			`CREATE TABLE IF NOT EXISTS metadata (resource TEXT, "key" TEXT, "value" TEXT, PRIMARY KEY (resource, "key"))`,
 			`CREATE TABLE IF NOT EXISTS share_references (resource TEXT PRIMARY KEY, target TEXT)`,
+			`CREATE TABLE IF NOT EXISTS version_ids (resource TEXT PRIMARY KEY, id TEXT)`,
 			`CREATE TABLE IF NOT EXISTS resource_locks (resource TEXT NOT NULL, lock_id TEXT NOT NULL, lock_json TEXT NOT NULL, expires_at BIGINT NOT NULL, PRIMARY KEY (resource, lock_id))`,
 		}
 	}
@@ -199,6 +201,7 @@ func schema(dialect dbDialect) []string {
 			"CREATE TABLE IF NOT EXISTS user_interaction (resource VARCHAR(255), grantee VARCHAR(255), role TEXT, favorite INT DEFAULT 0, PRIMARY KEY (resource, grantee))",
 			"CREATE TABLE IF NOT EXISTS metadata (resource VARCHAR(255), `key` VARCHAR(255), `value` TEXT, PRIMARY KEY (resource, `key`))",
 			"CREATE TABLE IF NOT EXISTS share_references (resource VARCHAR(255) PRIMARY KEY, target TEXT)",
+			"CREATE TABLE IF NOT EXISTS version_ids (resource VARCHAR(255) PRIMARY KEY, id VARCHAR(255))",
 			"CREATE TABLE IF NOT EXISTS resource_locks (resource VARCHAR(255) NOT NULL, lock_id VARCHAR(255) NOT NULL, lock_json TEXT NOT NULL, expires_at BIGINT NOT NULL, PRIMARY KEY (resource, lock_id))",
 		}
 	}
@@ -207,6 +210,7 @@ func schema(dialect dbDialect) []string {
 		"CREATE TABLE IF NOT EXISTS user_interaction (resource TEXT, grantee TEXT, role TEXT DEFAULT '', favorite INTEGER DEFAULT 0, PRIMARY KEY (resource, grantee))",
 		"CREATE TABLE IF NOT EXISTS metadata (resource TEXT, key TEXT, value TEXT, PRIMARY KEY (resource, key))",
 		"CREATE TABLE IF NOT EXISTS share_references (resource TEXT PRIMARY KEY, target TEXT)",
+		"CREATE TABLE IF NOT EXISTS version_ids (resource TEXT PRIMARY KEY, id TEXT)",
 		"CREATE TABLE IF NOT EXISTS resource_locks (resource TEXT NOT NULL, lock_id TEXT NOT NULL, lock_json TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (resource, lock_id))",
 	}
 }
@@ -273,6 +277,67 @@ func (fs *localfs) removeFromRecycledDB(ctx context.Context, key string) error {
 	_, err = stmt.Exec(key)
 	if err != nil {
 		return errors.Wrap(err, "localfs: error executing delete statement")
+	}
+	return nil
+}
+
+// getVersionID returns the stable id that keys the versions of a resource.
+// The id is stored in the database, so it survives overwrites (which create a
+// new inode) and renames (copyMD moves the row).
+func (fs *localfs) getVersionID(ctx context.Context, resource string) (string, bool, error) {
+	var id string
+	err := fs.db.QueryRow(fs.q("SELECT id FROM version_ids WHERE resource=?"), resource).Scan(&id)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return id, true, nil
+}
+
+// ensureVersionID returns the stable id of a resource, creating it on first
+// use.
+func (fs *localfs) ensureVersionID(ctx context.Context, resource string) (string, error) {
+	if id, ok, err := fs.getVersionID(ctx, resource); err != nil {
+		return "", err
+	} else if ok {
+		return id, nil
+	}
+	id := uuid.New().String()
+	stmt := fs.sql(
+		"INSERT INTO version_ids (resource, id) VALUES (?, ?) ON CONFLICT(resource) DO NOTHING",
+		"INSERT INTO version_ids (resource, id) VALUES (?, ?) ON DUPLICATE KEY UPDATE resource=resource",
+	)
+	if _, err := fs.db.Exec(fs.q(stmt), resource, id); err != nil {
+		return "", errors.Wrap(err, "localfs: error storing version id")
+	}
+	// Another writer may have inserted the row first; use the stored id.
+	stored, ok, err := fs.getVersionID(ctx, resource)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", errors.New("localfs: version id disappeared after insert")
+	}
+	return stored, nil
+}
+
+func (fs *localfs) removeVersionID(ctx context.Context, resource string) error {
+	_, err := fs.db.Exec(fs.q("DELETE FROM version_ids WHERE resource=?"), resource)
+	if err != nil {
+		return errors.Wrap(err, "localfs: error removing version id")
+	}
+	return nil
+}
+
+func (fs *localfs) moveVersionID(ctx context.Context, oldResource, newResource string) error {
+	if err := fs.removeVersionID(ctx, newResource); err != nil {
+		return err
+	}
+	_, err := fs.db.Exec(fs.q("UPDATE version_ids SET resource=? WHERE resource=?"), newResource, oldResource)
+	if err != nil {
+		return errors.Wrap(err, "localfs: error moving version id")
 	}
 	return nil
 }
@@ -445,6 +510,24 @@ func (fs *localfs) copyMD(s string, t string) (err error) {
 	}
 
 	stmt, err = fs.db.Prepare(fs.q("UPDATE share_references SET resource=? WHERE resource=?"))
+	if err != nil {
+		return errors.Wrap(err, "localfs: error preparing statement")
+	}
+	_, err = stmt.Exec(t, s)
+	if err != nil {
+		return errors.Wrap(err, "localfs: error executing delete statement")
+	}
+
+	stmt, err = fs.db.Prepare(fs.q("DELETE FROM version_ids WHERE resource=?"))
+	if err != nil {
+		return errors.Wrap(err, "localfs: error preparing statement")
+	}
+	_, err = stmt.Exec(t)
+	if err != nil {
+		return errors.Wrap(err, "localfs: error executing delete statement")
+	}
+
+	stmt, err = fs.db.Prepare(fs.q("UPDATE version_ids SET resource=? WHERE resource=?"))
 	if err != nil {
 		return errors.Wrap(err, "localfs: error preparing statement")
 	}

@@ -20,6 +20,7 @@ package localfs
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"fmt"
 	"io"
@@ -27,6 +28,8 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -60,6 +63,7 @@ type Config struct {
 	DataDirectory       string `mapstructure:"data_directory"`
 	RecycleBin          string `mapstructure:"recycle_bin"`
 	Versions            string `mapstructure:"versions"`
+	VersionsLayout      string `mapstructure:"versions_layout"`
 	Shadow              string `mapstructure:"shadow"`
 	References          string `mapstructure:"references"`
 
@@ -102,6 +106,9 @@ func (c *Config) ApplyDefaults() {
 	c.RecycleBin = path.Join(c.Shadow, "recycle_bin")
 	c.Versions = path.Join(c.Shadow, "versions")
 
+	if c.VersionsLayout == "" {
+		c.VersionsLayout = "path"
+	}
 }
 
 type localfs struct {
@@ -115,6 +122,10 @@ type localfs struct {
 // local filesystem.
 func NewLocalFS(c *Config) (storage.FS, error) {
 	c.ApplyDefaults()
+
+	if c.VersionsLayout != "path" && c.VersionsLayout != "id" {
+		return nil, errors.New("localfs: versions_layout must be \"path\" or \"id\"")
+	}
 
 	// create namespaces if they do not exist
 	namespaces := []string{c.DataDirectory, c.Uploads, c.Shadow, c.References, c.RecycleBin, c.Versions}
@@ -354,6 +365,89 @@ func (fs *localfs) wrapVersions(ctx context.Context, p string) string {
 		internal = path.Join(fs.conf.Versions, p)
 	}
 	return internal
+}
+
+// versionsLayoutDir is the directory that holds the versions of the current
+// user. The id-keyed layout keeps one directory per file under it.
+func (fs *localfs) versionsLayoutDir(ctx context.Context) string {
+	if fs.conf.DisableHome {
+		return fs.conf.Versions
+	}
+	layout, err := fs.GetHome(ctx)
+	if err != nil {
+		panic(err)
+	}
+	return path.Join(fs.conf.Versions, layout)
+}
+
+// versionsDirForID returns the versions directory of the file with the given
+// id. The directory does not move when the file is renamed or moved.
+func (fs *localfs) versionsDirForID(ctx context.Context, id string) string {
+	return path.Join(fs.versionsLayoutDir(ctx), id)
+}
+
+// versionsDir returns the directory that receives the next revision of np.
+// With versions_layout=id it is keyed by a stable id stored in the database;
+// otherwise it mirrors the data tree, as before.
+func (fs *localfs) versionsDir(ctx context.Context, np string) (string, error) {
+	if fs.conf.VersionsLayout != "id" {
+		return fs.wrapVersions(ctx, fs.unwrap(ctx, np)), nil
+	}
+	id, err := fs.ensureVersionID(ctx, np)
+	if err != nil {
+		return "", err
+	}
+	return fs.versionsDirForID(ctx, id), nil
+}
+
+// versionDirs returns the directories to read revisions from, in order. With
+// versions_layout=id the id-keyed directory comes first and the old
+// path-based directory is kept as a fallback, so versions written before the
+// switch stay visible.
+func (fs *localfs) versionDirs(ctx context.Context, np string) []string {
+	pathDir := fs.wrapVersions(ctx, np)
+	if fs.conf.VersionsLayout != "id" {
+		return []string{pathDir}
+	}
+	dirs := []string{}
+	if id, ok, err := fs.getVersionID(ctx, fs.wrap(ctx, np)); err == nil && ok {
+		dirs = append(dirs, fs.versionsDirForID(ctx, id))
+	}
+	if len(dirs) == 0 || dirs[0] != pathDir {
+		dirs = append(dirs, pathDir)
+	}
+	return dirs
+}
+
+// revisionPath returns the path of a revision, looking in the id-keyed
+// directory first and in the old path-based directory after it. The key is
+// accepted with or without the "v" prefix, because ListRevisions reports it
+// without the prefix while the files carry it.
+func (fs *localfs) revisionPath(ctx context.Context, np, revisionKey string) (string, error) {
+	for _, dir := range fs.versionDirs(ctx, np) {
+		for _, name := range []string{revisionKey, "v" + revisionKey} {
+			vp := path.Join(dir, name)
+			if fi, err := os.Stat(vp); err == nil && fi.Mode().IsRegular() {
+				return vp, nil
+			}
+		}
+	}
+	return "", errtypes.NotFound(revisionKey)
+}
+
+// dropVersionsOf removes the versions of a destination that a move replaces.
+func (fs *localfs) dropVersionsOf(ctx context.Context, internal string) error {
+	if fs.conf.VersionsLayout != "id" {
+		return nil
+	}
+	id, ok, err := fs.getVersionID(ctx, internal)
+	if err != nil || !ok {
+		return err
+	}
+	if err := os.RemoveAll(fs.versionsDirForID(ctx, id)); err != nil {
+		return errors.Wrap(err, "localfs: error removing the versions of the destination")
+	}
+	return fs.removeVersionID(ctx, internal)
 }
 
 func (fs *localfs) unwrap(ctx context.Context, np string) string {
@@ -1174,6 +1268,10 @@ func (fs *localfs) Move(ctx context.Context, oldRef, newRef *provider.Reference)
 		return errors.Wrap(err, "localfs: error moving "+oldName+" to "+newName)
 	}
 
+	if err := fs.dropVersionsOf(ctx, newName); err != nil {
+		return err
+	}
+
 	if err := fs.copyMD(oldName, newName); err != nil {
 		return errors.Wrap(err, "localfs: error copying metadata")
 	}
@@ -1208,6 +1306,10 @@ func (fs *localfs) moveReferences(ctx context.Context, oldName, newName string) 
 
 	if err := os.Rename(oldName, newName); err != nil {
 		return errors.Wrap(err, "localfs: error moving "+oldName+" to "+newName)
+	}
+
+	if err := fs.dropVersionsOf(ctx, newName); err != nil {
+		return err
 	}
 
 	if err := fs.copyMD(oldName, newName); err != nil {
@@ -1483,16 +1585,48 @@ func (r *rangeReadCloser) Close() error { return r.file.Close() }
 
 func (fs *localfs) archiveRevision(ctx context.Context, np string) error {
 	versionsDir := fs.wrapVersions(ctx, fs.unwrap(ctx, np))
+	if fs.conf.VersionsLayout == "id" {
+		if _, err := os.Stat(np); err == nil {
+			dir, err := fs.versionsDir(ctx, np)
+			if err != nil {
+				return err
+			}
+			versionsDir = dir
+		}
+	}
+
 	if err := os.MkdirAll(versionsDir, 0700); err != nil {
 		return errors.Wrap(err, "localfs: error creating file versions dir "+versionsDir)
 	}
 
-	vp := path.Join(versionsDir, fmt.Sprintf("v%d", time.Now().UnixNano()/int64(time.Millisecond)))
+	vp := path.Join(versionsDir, versionName())
 	if err := os.Rename(np, vp); err != nil {
 		return errors.Wrap(err, "localfs: error renaming from "+np+" to "+vp)
 	}
 
 	return nil
+}
+
+// versionName returns a unique name for a revision. The millisecond timestamp
+// keeps the old ordering and the suffix keeps two archives of the same
+// millisecond apart.
+func versionName() string {
+	ms := time.Now().UnixNano() / int64(time.Millisecond)
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("v%d", ms)
+	}
+	return fmt.Sprintf("v%d-%x", ms, b)
+}
+
+// versionTimestamp extracts the millisecond timestamp from a revision key,
+// which is either <ms> or <ms>-<suffix>.
+func versionTimestamp(key string) int64 {
+	if i := strings.IndexByte(key, '-'); i >= 0 {
+		key = key[:i]
+	}
+	ts, _ := strconv.ParseInt(key, 10, 64)
+	return ts
 }
 
 func (fs *localfs) ListRevisions(ctx context.Context, ref *provider.Reference) ([]*provider.FileVersion, error) {
@@ -1505,40 +1639,43 @@ func (fs *localfs) ListRevisions(ctx context.Context, ref *provider.Reference) (
 		return nil, errtypes.PermissionDenied("localfs: cannot list revisions under the virtual share folder")
 	}
 
-	versionsDir := fs.wrapVersions(ctx, np)
 	revisions := []*provider.FileVersion{}
-	entries, err := os.ReadDir(versionsDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			// Versions directory doesn't exist yet, return empty list
-			return revisions, nil
-		}
-		return nil, errors.Wrap(err, "localfs: error reading"+versionsDir)
-	}
-	mds := make([]iofs.FileInfo, 0, len(entries))
-	for _, entry := range entries {
-		info, err := entry.Info()
+	seen := map[string]bool{}
+	for _, versionsDir := range fs.versionDirs(ctx, np) {
+		entries, err := os.ReadDir(versionsDir)
 		if err != nil {
-			return nil, err
+			if os.IsNotExist(err) {
+				// Versions directory doesn't exist yet.
+				continue
+			}
+			return nil, errors.Wrap(err, "localfs: error reading "+versionsDir)
 		}
-		mds = append(mds, info)
-	}
-
-	for i := range mds {
-		// versions resemble v12345678
-		version := mds[i].Name()[1:]
-
-		mtime, err := strconv.ParseInt(version, 10, 64)
-		if err != nil {
-			continue
+		for _, entry := range entries {
+			info, err := entry.Info()
+			if err != nil {
+				return nil, err
+			}
+			// versions resemble v12345678 or v12345678-<suffix>
+			name := info.Name()
+			if !strings.HasPrefix(name, "v") {
+				continue
+			}
+			key := name[1:]
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			revisions = append(revisions, &provider.FileVersion{
+				Key:   key,
+				Size:  uint64(info.Size()),
+				Mtime: uint64(versionTimestamp(key) / 1000),
+				Etag:  calcEtag(ctx, info),
+			})
 		}
-		revisions = append(revisions, &provider.FileVersion{
-			Key:   version,
-			Size:  uint64(mds[i].Size()),
-			Mtime: uint64(mtime / 1000),
-			Etag:  calcEtag(ctx, mds[i]),
-		})
 	}
+	sort.SliceStable(revisions, func(i, j int) bool {
+		return versionTimestamp(revisions[i].Key) < versionTimestamp(revisions[j].Key)
+	})
 	return revisions, nil
 }
 
@@ -1552,14 +1689,13 @@ func (fs *localfs) DownloadRevision(ctx context.Context, ref *provider.Reference
 		return nil, errtypes.PermissionDenied("localfs: cannot download revisions under the virtual share folder")
 	}
 
-	versionsDir := fs.wrapVersions(ctx, np)
-	vp := path.Join(versionsDir, "v"+revisionKey)
+	vp, err := fs.revisionPath(ctx, np, revisionKey)
+	if err != nil {
+		return nil, err
+	}
 
 	r, err := os.Open(vp)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, errtypes.NotFound(vp)
-		}
 		return nil, errors.Wrap(err, "localfs: error reading "+vp)
 	}
 
@@ -1576,22 +1712,11 @@ func (fs *localfs) RestoreRevision(ctx context.Context, ref *provider.Reference,
 		return errtypes.PermissionDenied("localfs: cannot restore revisions under the virtual share folder")
 	}
 
-	versionsDir := fs.wrapVersions(ctx, np)
-	vp := path.Join(versionsDir, "v"+revisionKey)
-	np = fs.wrap(ctx, np)
-
-	// check revision exists
-	vs, err := os.Stat(vp)
+	vp, err := fs.revisionPath(ctx, np, revisionKey)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return errtypes.NotFound(revisionKey)
-		}
-		return errors.Wrap(err, "localfs: error stating "+vp)
+		return err
 	}
-
-	if !vs.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", vp)
-	}
+	np = fs.wrap(ctx, np)
 
 	if err := fs.archiveRevision(ctx, np); err != nil {
 		return err
@@ -1607,15 +1732,81 @@ func (fs *localfs) RestoreRevision(ctx context.Context, ref *provider.Reference,
 func (fs *localfs) PurgeRecycleItem(ctx context.Context, basePath, key, relativePath string) error {
 	rp := fs.wrapRecycleBin(ctx, key)
 
+	if err := fs.removeVersionsOf(ctx, rp, key); err != nil {
+		return err
+	}
 	if err := os.Remove(rp); err != nil {
 		return errors.Wrap(err, "localfs: error deleting recycle item")
 	}
 	return nil
 }
 
+// removeVersionsOf removes the versions of a recycled item. It must run before
+// the item is removed: the version id is read from the database, which is
+// keyed by the original path, and the recycle entry still knows it.
+func (fs *localfs) removeVersionsOf(ctx context.Context, rp, key string) error {
+	original, err := fs.getRecycledEntry(ctx, key)
+	if err != nil || original == "" {
+		return nil
+	}
+	if err := fs.removeVersionsOfPath(ctx, original); err != nil {
+		return err
+	}
+	if fs.conf.VersionsLayout != "id" {
+		return nil
+	}
+	// A recycled directory carries the versions of its children, keyed by
+	// their original paths.
+	return filepath.Walk(rp, func(p string, fi os.FileInfo, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if !fi.Mode().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(rp, p)
+		if err != nil {
+			return err
+		}
+		return fs.removeVersionsOfPath(ctx, path.Join(original, filepath.ToSlash(rel)))
+	})
+}
+
+func (fs *localfs) removeVersionsOfPath(ctx context.Context, original string) error {
+	// The old path-based location.
+	if err := os.RemoveAll(fs.wrapVersions(ctx, original)); err != nil {
+		return errors.Wrap(err, "localfs: error removing versions of "+original)
+	}
+	if fs.conf.VersionsLayout != "id" {
+		return nil
+	}
+	internal := fs.wrap(ctx, original)
+	id, ok, err := fs.getVersionID(ctx, internal)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	if err := os.RemoveAll(fs.versionsDirForID(ctx, id)); err != nil {
+		return errors.Wrap(err, "localfs: error removing versions of "+original)
+	}
+	return fs.removeVersionID(ctx, internal)
+}
+
 func (fs *localfs) EmptyRecycle(ctx context.Context) error {
 	rp := fs.wrapRecycleBin(ctx, "/")
 
+	if entries, err := os.ReadDir(rp); err == nil {
+		for _, entry := range entries {
+			if err := fs.removeVersionsOf(ctx, path.Join(rp, entry.Name()), entry.Name()); err != nil {
+				return err
+			}
+		}
+	}
 	if err := os.RemoveAll(rp); err != nil {
 		return errors.Wrap(err, "localfs: error deleting recycle files")
 	}
@@ -1703,6 +1894,18 @@ func (fs *localfs) RestoreRecycleItem(ctx context.Context, basePath, key, relati
 		localRestorePath = fs.wrapReferences(ctx, filePath)
 	default:
 		localRestorePath = fs.wrap(ctx, filePath)
+	}
+
+	if fs.conf.VersionsLayout == "id" {
+		oldInternal := fs.wrap(ctx, filePath)
+		if fs.isShareFolder(ctx, filePath) {
+			oldInternal = fs.wrapReferences(ctx, filePath)
+		}
+		if oldInternal != localRestorePath {
+			if err := fs.moveVersionID(ctx, oldInternal, localRestorePath); err != nil {
+				return err
+			}
+		}
 	}
 
 	if _, err = os.Stat(localRestorePath); err == nil {
