@@ -37,6 +37,7 @@ type config struct {
 	ShareFolder         string `docs:"/MyShares;Path for storing share references."                               mapstructure:"share_folder"`
 	UserLayout          string `docs:"{{.Username}};Template for user home directories"                           mapstructure:"user_layout"`
 	VirtualHomeTemplate string `docs:";Optional template for virtual home path (e.g., /home/{{.Username}})"      mapstructure:"virtual_home_template"`
+	VersionsLayout      string `docs:"path;Layout of the versions directory: path or id." mapstructure:"versions_layout"`
 }
 
 func (c *config) ApplyDefaults() {
@@ -73,6 +74,7 @@ func New(ctx context.Context, m map[string]any) (storage.FS, error) {
 		ShareFolder:         c.ShareFolder,
 		UserLayout:          c.UserLayout,
 		VirtualHomeTemplate: c.VirtualHomeTemplate,
+		VersionsLayout:      c.VersionsLayout,
 	}
 	return localfs.NewLocalFS(&conf)
 }
