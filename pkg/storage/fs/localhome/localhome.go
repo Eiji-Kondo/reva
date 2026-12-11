@@ -43,6 +43,7 @@ type config struct {
 	DBHost              string `docs:";Host of the database, when the engine is postgres" mapstructure:"db_host"`
 	DBPort              int    `docs:";Port of the database, when the engine is postgres" mapstructure:"db_port"`
 	DBName              string `docs:";Name of the database, when the engine is postgres" mapstructure:"db_name"`
+	VersionsLayout      string `docs:"path;Layout of the versions directory: path or id." mapstructure:"versions_layout"`
 }
 
 func (c *config) ApplyDefaults() {
@@ -85,6 +86,7 @@ func New(ctx context.Context, m map[string]any) (storage.FS, error) {
 		DBHost:              c.DBHost,
 		DBPort:              c.DBPort,
 		DBName:              c.DBName,
+		VersionsLayout:      c.VersionsLayout,
 	}
 	return localfs.NewLocalFS(&conf)
 }
