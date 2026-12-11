@@ -123,6 +123,8 @@ type localfs struct {
 func NewLocalFS(c *Config) (storage.FS, error) {
 	c.ApplyDefaults()
 
+	fmt.Fprintf(os.Stderr, "localfs: versions_layout=%q root=%q\n", c.VersionsLayout, c.Root)
+
 	if c.VersionsLayout != "path" && c.VersionsLayout != "id" {
 		return nil, errors.New("localfs: versions_layout must be \"path\" or \"id\"")
 	}

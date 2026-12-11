@@ -20,6 +20,8 @@ package localhome
 
 import (
 	"context"
+	"fmt"
+	"os"
 
 	"github.com/cs3org/reva/v3/pkg/storage"
 	"github.com/cs3org/reva/v3/pkg/storage/fs/registry"
@@ -68,6 +70,8 @@ func New(ctx context.Context, m map[string]any) (storage.FS, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	fmt.Fprintf(os.Stderr, "localhome: versions_layout=%q m=%v\n", c.VersionsLayout, m)
 
 	conf := localfs.Config{
 		Root:                c.Root,
