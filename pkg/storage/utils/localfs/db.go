@@ -26,12 +26,14 @@ import (
 	"strconv"
 	"strings"
 
+	_ "github.com/glebarez/go-sqlite"
+	"github.com/google/uuid"
+	"github.com/pkg/errors"
+
 	"github.com/cs3org/reva/v3/cmd/revad/pkg/config"
 	"github.com/cs3org/reva/v3/pkg/sharedconf"
 	// Provides the database drivers of the store.
 	_ "github.com/lib/pq"
-	_ "github.com/glebarez/go-sqlite"
-	"github.com/pkg/errors"
 )
 
 // dbDialect selects the SQL flavour. PostgreSQL rejects the ? placeholder and
@@ -41,6 +43,7 @@ type dbDialect int
 const (
 	dialectSQLite dbDialect = iota
 	dialectPostgres
+	dialectMySQL
 )
 
 const (
@@ -163,6 +166,18 @@ func schema(dialect dbDialect) []string {
 			`CREATE TABLE IF NOT EXISTS user_interaction (resource TEXT, grantee TEXT, role TEXT DEFAULT '', favorite INTEGER DEFAULT 0, PRIMARY KEY (resource, grantee))`,
 			`CREATE TABLE IF NOT EXISTS metadata (resource TEXT, "key" TEXT, "value" TEXT, PRIMARY KEY (resource, "key"))`,
 			`CREATE TABLE IF NOT EXISTS share_references (resource TEXT PRIMARY KEY, target TEXT)`,
+			`CREATE TABLE IF NOT EXISTS version_ids (resource TEXT PRIMARY KEY, id TEXT)`,
+			`CREATE TABLE IF NOT EXISTS resource_locks (resource TEXT NOT NULL, lock_id TEXT NOT NULL, lock_json TEXT NOT NULL, expires_at BIGINT NOT NULL, PRIMARY KEY (resource, lock_id))`,
+		}
+	}
+	if dialect == dialectMySQL {
+		return []string{
+			"CREATE TABLE IF NOT EXISTS recycled_entries (`key` VARCHAR(255) PRIMARY KEY, path TEXT)",
+			"CREATE TABLE IF NOT EXISTS user_interaction (resource VARCHAR(255), grantee VARCHAR(255), role TEXT, favorite INT DEFAULT 0, PRIMARY KEY (resource, grantee))",
+			"CREATE TABLE IF NOT EXISTS metadata (resource VARCHAR(255), `key` VARCHAR(255), `value` TEXT, PRIMARY KEY (resource, `key`))",
+			"CREATE TABLE IF NOT EXISTS share_references (resource VARCHAR(255) PRIMARY KEY, target TEXT)",
+			"CREATE TABLE IF NOT EXISTS version_ids (resource VARCHAR(255) PRIMARY KEY, id VARCHAR(255))",
+			"CREATE TABLE IF NOT EXISTS resource_locks (resource VARCHAR(255) NOT NULL, lock_id VARCHAR(255) NOT NULL, lock_json TEXT NOT NULL, expires_at BIGINT NOT NULL, PRIMARY KEY (resource, lock_id))",
 		}
 	}
 	return []string{
@@ -170,7 +185,19 @@ func schema(dialect dbDialect) []string {
 		"CREATE TABLE IF NOT EXISTS user_interaction (resource TEXT, grantee TEXT, role TEXT DEFAULT '', favorite INTEGER DEFAULT 0, PRIMARY KEY (resource, grantee))",
 		"CREATE TABLE IF NOT EXISTS metadata (resource TEXT, `key` TEXT, `value` TEXT, PRIMARY KEY (resource, `key`))",
 		"CREATE TABLE IF NOT EXISTS share_references (resource TEXT PRIMARY KEY, target TEXT)",
+		"CREATE TABLE IF NOT EXISTS version_ids (resource TEXT PRIMARY KEY, id TEXT)",
+		"CREATE TABLE IF NOT EXISTS resource_locks (resource TEXT NOT NULL, lock_id TEXT NOT NULL, lock_json TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (resource, lock_id))",
 	}
+}
+
+// sql picks the statement for the connection's dialect. PostgreSQL shares
+// the SQLite statements because both implement the standard ON CONFLICT
+// upsert clause.
+func (fs *localfs) sql(sqliteStmt, mysqlStmt string) string {
+	if fs.dialect == dialectMySQL {
+		return mysqlStmt
+	}
+	return sqliteStmt
 }
 
 // q adapts a statement to the dialect of the connection. The statements are
@@ -229,6 +256,87 @@ func (fs *localfs) removeFromRecycledDB(ctx context.Context, key string) error {
 		return errors.Wrap(err, "localfs: error executing delete statement")
 	}
 	return nil
+}
+
+// getVersionID returns the stable id that keys the versions of a resource.
+// The id is stored in the database, so it survives overwrites (which create a
+// new inode) and renames (copyMD moves the row).
+func (fs *localfs) getVersionID(ctx context.Context, resource string) (string, bool, error) {
+	var id string
+	err := fs.db.QueryRow(fs.q("SELECT id FROM version_ids WHERE resource=?"), resource).Scan(&id)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return id, true, nil
+}
+
+// ensureVersionID returns the stable id of a resource, creating it on first
+// use.
+func (fs *localfs) ensureVersionID(ctx context.Context, resource string) (string, error) {
+	if id, ok, err := fs.getVersionID(ctx, resource); err != nil {
+		return "", err
+	} else if ok {
+		return id, nil
+	}
+	id := uuid.New().String()
+	stmt := fs.sql(
+		"INSERT INTO version_ids (resource, id) VALUES (?, ?) ON CONFLICT(resource) DO NOTHING",
+		"INSERT INTO version_ids (resource, id) VALUES (?, ?) ON DUPLICATE KEY UPDATE resource=resource",
+	)
+	if _, err := fs.db.Exec(fs.q(stmt), resource, id); err != nil {
+		return "", errors.Wrap(err, "localfs: error storing version id")
+	}
+	// Another writer may have inserted the row first; use the stored id.
+	stored, ok, err := fs.getVersionID(ctx, resource)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", errors.New("localfs: version id disappeared after insert")
+	}
+	return stored, nil
+}
+
+func (fs *localfs) removeVersionID(ctx context.Context, resource string) error {
+	_, err := fs.db.Exec(fs.q("DELETE FROM version_ids WHERE resource=?"), resource)
+	if err != nil {
+		return errors.Wrap(err, "localfs: error removing version id")
+	}
+	return nil
+}
+
+func (fs *localfs) moveVersionID(ctx context.Context, oldResource, newResource string) error {
+	if err := fs.removeVersionID(ctx, newResource); err != nil {
+		return err
+	}
+	_, err := fs.db.Exec(fs.q("UPDATE version_ids SET resource=? WHERE resource=?"), newResource, oldResource)
+	if err != nil {
+		return errors.Wrap(err, "localfs: error moving version id")
+	}
+	return nil
+}
+
+// aclIdentity drops the idp from an ACL grantee key. localfs lays users out by
+// username, so the idp is not part of a user's identity here, and callers do not
+// always know it: the share manager stores only the username, so a revoke
+// arrives as "u:marie:primary@" while the grant was written as
+// "u:marie:primary@https://idp.example.test". Matching on the identity keeps
+// add, remove and resolution in agreement.
+func aclIdentity(grantee string) string {
+	if i := strings.LastIndex(grantee, "@"); i >= 0 {
+		return grantee[:i]
+	}
+	return grantee
+}
+
+// aclIdentityArgs returns the length and prefix arguments used to match every
+// row that belongs to the same identity as grantee.
+func aclIdentityArgs(grantee string) (int64, string) {
+	identity := aclIdentity(grantee)
+	return int64(len(identity) + 1), identity + "@"
 }
 
 func (fs *localfs) addToACLDB(ctx context.Context, resource, grantee, role string) error {
@@ -376,6 +484,26 @@ func (fs *localfs) copyMD(s string, t string) (err error) {
 	_, err = stmt.Exec(t, s)
 	if err != nil {
 		return errors.Wrap(err, "localfs: error executing update statement")
+	}
+
+	stmt, err = fs.db.Prepare(fs.q("DELETE FROM version_ids WHERE resource=?"))
+	if err != nil {
+		return errors.Wrap(err, "localfs: error preparing statement")
+	}
+	_, err = stmt.Exec(t)
+	_ = stmt.Close()
+	if err != nil {
+		return errors.Wrap(err, "localfs: error executing delete statement")
+	}
+
+	stmt, err = fs.db.Prepare(fs.q("UPDATE version_ids SET resource=? WHERE resource=?"))
+	if err != nil {
+		return errors.Wrap(err, "localfs: error preparing statement")
+	}
+	_, err = stmt.Exec(t, s)
+	_ = stmt.Close()
+	if err != nil {
+		return errors.Wrap(err, "localfs: error executing delete statement")
 	}
 	return nil
 }
