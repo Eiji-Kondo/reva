@@ -198,7 +198,7 @@ func schema(dialect dbDialect) []string {
 	if dialect == dialectMySQL {
 		return []string{
 			"CREATE TABLE IF NOT EXISTS recycled_entries (`key` VARCHAR(255) PRIMARY KEY, path TEXT)",
-			"CREATE TABLE IF NOT EXISTS user_interaction (resource VARCHAR(255), grantee VARCHAR(255), role TEXT, favorite INT DEFAULT 0, PRIMARY KEY (resource, grantee))",
+			"CREATE TABLE IF NOT EXISTS user_interaction (resource VARCHAR(255), grantee VARCHAR(255), role VARCHAR(255) DEFAULT '', favorite INT DEFAULT 0, PRIMARY KEY (resource, grantee))",
 			"CREATE TABLE IF NOT EXISTS metadata (resource VARCHAR(255), `key` VARCHAR(255), `value` TEXT, PRIMARY KEY (resource, `key`))",
 			"CREATE TABLE IF NOT EXISTS share_references (resource VARCHAR(255) PRIMARY KEY, target TEXT)",
 			"CREATE TABLE IF NOT EXISTS version_ids (resource VARCHAR(255) PRIMARY KEY, id VARCHAR(255))",
@@ -387,7 +387,8 @@ func (fs *localfs) addToACLDB(ctx context.Context, resource, grantee, role strin
 }
 
 func (fs *localfs) getACLs(ctx context.Context, resource string) (*sql.Rows, error) {
-	grants, err := fs.db.Query(fs.q("SELECT grantee, role FROM user_interaction WHERE resource=?"), resource)
+	// MySQL leaves role NULL on a favorite-only row; COALESCE keeps the scan working.
+	grants, err := fs.db.Query(fs.q("SELECT grantee, COALESCE(role, '') FROM user_interaction WHERE resource=?"), resource)
 	if err != nil {
 		return nil, err
 	}
